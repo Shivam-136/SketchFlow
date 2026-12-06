@@ -95,7 +95,7 @@ export async function saveBoard(board) {
     id: board.id,
     name: (board.name || 'Untitled Board').trim(),
     createdAt: board.createdAt || Date.now(),
-    updatedAt: Date.now(),
+    updatedAt: board.updatedAt || Date.now(),
     elements: Array.isArray(board.elements) ? board.elements : [],
     viewport: {
       zoom: Number(board.viewport?.zoom) || 1,

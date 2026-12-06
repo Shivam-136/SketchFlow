@@ -1,7 +1,7 @@
 # SketchFlow — Project Documentation & Engineering Progress
 
-**Document Version:** 1.4.0  
-**Last Updated:** November 2026  
+**Document Version:** 1.5.0  
+**Last Updated:** December 2026  
 **Project Name:** SketchFlow  
 **Project Type:** Excalidraw-inspired Online Whiteboard Application  
 **Architecture:** Pure Client-Side Single Page Application (SPA)  
@@ -274,7 +274,9 @@ Located in the floating sidebar (`PropertiesPanel.jsx`), adapting contextually t
           [Reverts active tool to 'selection']
 ```
 
-- **Double-Click Re-editing:** Double-clicking an existing text element hit-tests the element, temporarily hides its static canvas rendering, and mounts the textarea overlay with identical styling and content.
+- **Double-Click / Double-Tap Re-editing & Quick Creation:**
+  - **Double-Click / Double-Tap on Existing Text:** Hit-tests existing text elements top-to-bottom, temporarily hides static canvas text rendering, and mounts the textarea overlay in-place with identical typography and styling.
+  - **Double-Click / Double-Tap on Empty Canvas Area:** In `selection` and non-interfering shape tools (`rectangle`, `circle`, `diamond`, `arrow`, `line`), double-clicking (desktop) or double-tapping (mobile touch/pen via `DoubleTapDetector`) an empty canvas region mounts the inline text editor synchronously via `flushSync` and activates immediate input focus (`preventScroll: true`) at exact zoom- and pan-adjusted canvas coordinates. Non-text shapes/images, single-click Pencil dots, Eraser clicks, Hand pan mode, and single-click Text Tool behavior are unaffected.
 
 ### 3.7 Export and Import
 
@@ -510,6 +512,26 @@ When switching between boards:
 
 ---
 
+### 3.12 Double-Click / Double-Tap to Create Text Architecture (v1.5.0)
+
+SketchFlow provides immediate, friction-free text creation by double-clicking (desktop) or double-tapping (mobile) directly on empty canvas areas without requiring manual tool switching, while preserving every capability of the dedicated Text Tool (`T`).
+
+1. **Unified Target Resolution ([`canvasInteractionUtils.js`](file:///c:/Users/ASUS/OneDrive/Desktop/SketchFlow/src/utils/canvasInteractionUtils.js)):**
+   - `resolveCanvasDoubleInteractAction({ canvasPoint, elements, zoom, activeTool })` resolves actions deterministically:
+     1. Existing text elements hit-tested top-to-bottom open for in-place editing (`action: 'edit_text'`).
+     2. Non-interfering active tools (`selection`, `rectangle`, `circle`, `diamond`, `arrow`, `line`) hitting an empty canvas region (zero overlapping elements) open a new text editor (`action: 'create_text'`).
+     3. Active tools where single-click has immediate actions (`text`, `pencil`, `eraser`, `hand`) or clicks landing on non-text shapes/images return `action: 'none'`.
+2. **Mobile Touch Double-Tap Recognizer (`DoubleTapDetector`):**
+   - Tracks single-finger `touch`/`pen` taps inside [`Whiteboard.jsx`](file:///c:/Users/ASUS/OneDrive/Desktop/SketchFlow/src/components/canvas/Whiteboard.jsx) (`maxDelayMs: 350`, `maxHoldMs: 350`, `maxMovePx: 12`, `maxDistancePx: 28`).
+   - Automatically invalidates tap history on single-finger drawing drags, two-finger pinch/pan navigation (`activePointerCount > 1`), triple taps, and `pointercancel` events.
+   - Deduplicates native trailing `dblclick` events (`lastTouchDoubleTapTimeRef`) so mobile and touchscreen hybrid browsers never trigger twice.
+   - [`SelectionTool.js`](file:///c:/Users/ASUS/OneDrive/Desktop/SketchFlow/src/components/tools/SelectionTool.js) applies a `6 / zoom` touch jitter deadzone on initial tap-drag checks so minor thumb roll (`< 6px`) while double-tapping existing text never nudges text coordinates.
+3. **Synchronous Keyboard Activation & Conflict Protection ([`Whiteboard.jsx`](file:///c:/Users/ASUS/OneDrive/Desktop/SketchFlow/src/components/canvas/Whiteboard.jsx)):**
+   - Uses `flushSync` from `react-dom` and `focus({ preventScroll: true })` inside user tap/double-click handlers so mobile browsers open the virtual keyboard immediately without scrolling ancestor viewports.
+   - Synchronizes `editingTextRef` alongside React state (`syncSetEditingText`), reads live store viewport/elements on demand (`useCanvasStore.getState()`), keys auto-focus strictly by `editingSessionKey` (preserving mid-text caret position during typing), guards against premature synthetic blur within `140ms` of editor mount (`editorOpenedAtRef`), and halts event bubbling (`onDoubleClick={(e) => e.stopPropagation()}`).
+
+---
+
 ### 3.5 Mobile Responsive & Touch System Architecture (v1.4.0)
 
 SketchFlow incorporates a fully responsive, touch-first mobile architecture providing parity across smartphone viewports (320px–480px), large phones (481px–640px), tablets (641px–1024px), and desktop displays (1025px+):
@@ -716,7 +738,8 @@ SketchFlow/
 │   ├── imageToolAudit.mjs          # 59 tests: Formats, sanitization, IndexedDB, transforms, export
 │   ├── themeAudit.mjs              # 32 tests: Light/Dark/System, persistence, listeners, canvas protection
 │   ├── multipleBoardsAudit.mjs     # 94 tests: Creation, isolation, switching, duplicate, delete flow, cancellation, image safety, migration, project I/O
-│   └── mobileResponsiveAudit.mjs   # 19 tests: Touch targets, pinch-to-zoom math, handle hit tolerance, responsive layout, 320px safety
+│   ├── mobileResponsiveAudit.mjs   # 19 tests: Touch targets, pinch-to-zoom math, handle hit tolerance, responsive layout, 320px safety
+│   └── doubleClickTextAudit.mjs    # 18 tests: Desktop double-click, mobile DoubleTapDetector, coordinate accuracy, conflict & regression guards
 │
 └── src/
     ├── main.jsx                    # React DOM root initialization
@@ -725,7 +748,7 @@ SketchFlow/
     │
     ├── components/
     │   ├── canvas/
-    │   │   ├── Whiteboard.jsx          # Primary canvas, touch/pointer event handling, pinch-to-zoom, text overlay
+    │   │   ├── Whiteboard.jsx          # Primary canvas, touch/pointer event handling, pinch-to-zoom, double-click/tap text editor
     │   │   ├── CanvasRenderer.js       # Pure 2D canvas drawing routines (roughness, shapes, images)
     │   │   ├── DrawingEngine.js        # Dispatches canvas events to active tool classes
     │   │   └── SelectionManager.js     # Touch-aware 8-point handle hit-testing (16px touch / 8px mouse), resizing math
@@ -748,7 +771,7 @@ SketchFlow/
     │   │   └── Tooltip.jsx             # Themed hover tooltip suppressed on touch screens
     │   │
     │   └── tools/
-    │       ├── SelectionTool.js        # Single selection, marquee drag, translation, touch-aware resize dispatch
+    │       ├── SelectionTool.js        # Single selection, marquee drag, translation, touch jitter guard, touch-aware resize dispatch
     │       ├── RectangleTool.js        # Drag-to-draw rectangle with corner rounding support
     │       ├── CircleTool.js           # Drag-to-draw ellipse and circle geometry
     │       ├── DiamondTool.js          # Decision diamond geometry with 4 vertices
@@ -768,13 +791,8 @@ SketchFlow/
     │
     └── utils/
         ├── canvasUtils.js              # Transforms (screenToCanvas, canvasToScreen), themed grid, measureText
+        ├── canvasInteractionUtils.js   # DoubleTapDetector, double-click/tap text resolution, container client coordinate conversion
         ├── geometryUtils.js            # Bounding box calculations, distance formulas, resize handle positions
-        ├── hitTestUtils.js             # Exact geometric hit-testing for rectangles, diamonds, circles, lines, images
-        ├── exportUtils.js              # High-DPI PNG, SVG XML, single-board JSON, and .sketchflow-project export/import
-        ├── storageUtils.js             # LocalStorage persistence wrapper with error handling
-        ├── boardStorage.js             # IndexedDB boards database (sketchflow_db v2), migration, and safe orphan cleanup
-        ├── imageStorage.js             # IndexedDB asset database (sketchflow_db) with in-memory caching & cleanup
-        └── imageUtils.js               # Image validation, safe SVG sanitization, aspect ratio scaling, element creation
         ├── hitTestUtils.js             # Exact geometric hit-testing for rectangles, diamonds, circles, lines, images
         ├── exportUtils.js              # High-DPI PNG, SVG XML, single-board JSON, and .sketchflow-project export/import
         ├── storageUtils.js             # LocalStorage persistence wrapper with error handling
@@ -789,7 +807,7 @@ SketchFlow/
 
 ### 6.1 Automated Test Suites Summary
 
-The project includes seven automated test suites run directly via `npm test`:
+The project includes nine automated test suites run directly via `npm test`:
 
 | Test Suite | File | Tests Run | Result | Scope & Focus |
 | :--- | :--- | :---: | :---: | :--- |
@@ -801,7 +819,8 @@ The project includes seven automated test suites run directly via `npm test`:
 | **Theme System Audit** | `tests/themeAudit.mjs` | 32 | 32 Passed | Light/Dark/System theme resolution, LocalStorage persistence, DOM attribute synchronization, dynamic OS preference change listener, zero element color mutation, undo/redo history isolation, export invariance, and theme-adaptive grid rendering. |
 | **Multiple Boards Audit** | `tests/multipleBoardsAudit.mjs` | 94 | 94 Passed | Creation, unique IDs, data independence, switching lifecycle, refresh persistence, rename validation, duplicate deep-clone, delete inactive/active/last, cancellation handling, deletion error handling, image asset safety, orphan cleanup, legacy migration, migration idempotency, undo/redo isolation, viewport isolation, rapid switching race conditions, project export/import, single-board compatibility, Light & Dark modes, search & sorting. |
 | **Mobile Responsive Audit** | `tests/mobileResponsiveAudit.mjs` | 19 | 19 Passed | Touch target sizing (min 44x44px), all 11 drawing tools on mobile toolbar, color swatch sizing, tooltip hover suppression, touch-aware resize handles (16px touch vs 8px mouse tolerance), pinch-to-zoom distance & midpoint math, 2-finger stroke cancellation, mobile layout transformations (Navbar drawer, bottom sheet properties, bottom-bar floating controls), and 320px viewport safety. |
-| **Total** | | **328** | **328 Passed (0 Failed)** | **100% Automated Test Pass Rate** |
+| **Double-Click Text Audit** | `tests/doubleClickTextAudit.mjs` | 18 | 18 Passed | Desktop double-click on empty canvas vs existing text vs shapes/images, mobile `DoubleTapDetector` (delay/hold/jitter/triple-tap/drag/pinch/cancel), zoom/pan/rect coordinate precision, undo/redo, Light/Dark themes, touch jitter guard, existing tools regression, and Whiteboard integration guards. |
+| **Total** | | **367** | **367 Passed (0 Failed)** | **100% Automated Test Pass Rate** |
 
 ### 6.2 Board Deletion Flow & IndexedDB Persistence Fix (v1.3.1 Audit)
 
@@ -848,7 +867,7 @@ The project includes seven automated test suites run directly via `npm test`:
 
 > [!IMPORTANT]
 > **Automated vs. Manual Browser Verification Notice:**  
-> The 309 automated tests execute in a Node.js simulation environment utilizing headless DOM, Canvas 2D context, IndexedDB, and LocalStorage mocks. While these tests verify mathematical logic, state transitions, event lifecycles, and serialization integrity, they are **automated programmatic tests** and do not replace physical hardware QA on actual touch devices or long-term browser memory leak profiling.
+> The 367 automated tests execute in a Node.js simulation environment utilizing headless DOM, Canvas 2D context, IndexedDB, and LocalStorage mocks. While these tests verify mathematical logic, state transitions, event lifecycles, and serialization integrity, they are **automated programmatic tests** and do not replace physical hardware QA on actual touch devices or long-term browser memory leak profiling.
 
 ---
 
@@ -859,16 +878,16 @@ The production build is executed using Vite and compiles the application into op
 - **Build Command:** `npm run build`
 - **Bundler Version:** Vite v5.4.21
 - **Target:** ECMAScript Modern Browsers (`esbuild`)
-- **Compilation Time:** ~17.3 seconds
+- **Compilation Time:** ~13.6 seconds
 - **Exit Code:** 0 (Clean build, zero warnings or errors)
 
 ### Build Output & Asset Sizes
 ```
 dist/index.html                   2.19 kB │ gzip:  1.04 kB
-dist/assets/index-C93m3PUX.css   38.24 kB │ gzip:  6.99 kB
-dist/assets/index-B2u7vEVc.js   331.57 kB │ gzip: 90.41 kB
+dist/assets/index-t9kr13kb.css   38.29 kB │ gzip:  7.00 kB
+dist/assets/index-DeN5yhZs.js   336.52 kB │ gzip: 91.87 kB
 ```
-- **Total Compressed Size:** ~98.44 kB (gzipped)
+- **Total Compressed Size:** ~99.91 kB (gzipped)
 
 ---
 
@@ -876,6 +895,7 @@ dist/assets/index-B2u7vEVc.js   331.57 kB │ gzip: 90.41 kB
 
 | Module | Status | Verification Method |
 | :--- | :---: | :--- |
+| **Double-Click / Double-Tap Text** | **Implemented** | 18-test suite: empty canvas create, existing text edit, `DoubleTapDetector`, pinch/drag/cancel guards, zoom/pan math, undo/redo, themes |
 | **100% Mobile Responsive Whiteboard** | **Implemented** | 19-test dedicated suite: touch targets >=44px, bottom toolbar, drawer, 16px touch handle hits, pinch-to-zoom math, 320px safety |
 | **Multiple Boards Management** | **Implemented** | 94-test suite: creation, isolation, switching, duplicate, delete flow, cancellation, image safety, migration, project I/O |
 | **Drawing Tools (11 Tools)** | **Implemented** | Automated tool lifecycle & regression tests (236 tests) |
@@ -941,7 +961,7 @@ npm run dev
 - Supports instant Hot Module Replacement (HMR).
 
 ### 10.4 Running Tests
-Run the comprehensive 236-test automated verification suite:
+Run the comprehensive 367-test automated verification suite:
 ```bash
 npm test
 ```

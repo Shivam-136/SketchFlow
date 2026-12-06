@@ -13,6 +13,8 @@ export class SelectionTool {
     this.hasMoved = false;
     this.clickedElement = null;
     this.isShift = false;
+    this.isTouch = false;
+    this.zoom = 1;
   }
 
   getCursor(point, zoom) {
@@ -51,6 +53,8 @@ export class SelectionTool {
     this.hasMoved = false;
     this.clickedElement = null;
     this.isShift = isShift;
+    this.isTouch = isTouch;
+    this.zoom = zoom || 1;
 
     // 1. Check if clicking on a resize handle of existing selection
     if (selectedElements.length > 0) {
@@ -116,7 +120,11 @@ export class SelectionTool {
     if (this.mode === 'dragging' && this.dragStart) {
       const dx = point.x - this.dragStart.x;
       const dy = point.y - this.dragStart.y;
-      if (Math.hypot(dx, dy) > 2) {
+      const dragThreshold = this.isTouch ? 6 / (this.zoom || 1) : 2;
+      if (!this.hasMoved) {
+        if (Math.hypot(dx, dy) <= dragThreshold) {
+          return null;
+        }
         this.hasMoved = true;
       }
 
@@ -183,6 +191,7 @@ export class SelectionTool {
     this.hasMoved = false;
     this.clickedElement = null;
     this.isShift = false;
+    this.isTouch = false;
 
     return { type: 'pointer_up', prevMode, box };
   }

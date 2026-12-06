@@ -1,11 +1,16 @@
 import React, { useRef, useEffect, useState, useCallback } from 'react';
+import { flushSync } from 'react-dom';
 import { useCanvasStore } from '../../store/canvasStore.js';
 import { useThemeStore } from '../../store/themeStore.js';
 import { DrawingEngine } from './DrawingEngine.js';
 import { renderElementOnContext, renderSelectionBox, renderMarquee } from './CanvasRenderer.js';
 import { screenToCanvas, canvasToScreen, drawGrid, measureText, generateId } from '../../utils/canvasUtils.js';
 import { getElementsBounds } from '../../utils/geometryUtils.js';
-import { hitTestElement } from '../../utils/hitTestUtils.js';
+import {
+  DoubleTapDetector,
+  resolveCanvasDoubleInteractAction,
+  getClientPointToCanvas
+} from '../../utils/canvasInteractionUtils.js';
 import { registerRedrawCallback } from '../../utils/imageStorage.js';
 import { isSupportedImageFile, createImageElementFromFile } from '../../utils/imageUtils.js';
 
@@ -40,6 +45,12 @@ export function Whiteboard() {
     engineRef.current = new DrawingEngine(useCanvasStore);
   }
 
+  // Double-tap detector for mobile touch devices
+  const doubleTapDetectorRef = useRef(null);
+  if (!doubleTapDetectorRef.current) {
+    doubleTapDetectorRef.current = new DoubleTapDetector();
+  }
+
   // Pointer & Touch State Refs (synchronous tracking to avoid React useState latency)
   const isPointerDownRef = useRef(false);
   const isPanningRef = useRef(false);
@@ -49,6 +60,10 @@ export function Whiteboard() {
   const textClickDownRef = useRef(null);
   const isCancelingRef = useRef(false);
   const isCommittingRef = useRef(false);
+  const editingTextRef = useRef(null);
+  const editorSessionCounterRef = useRef(0);
+  const editorOpenedAtRef = useRef(0);
+  const lastTouchDoubleTapTimeRef = useRef(0);
   const [cursorStyle, setCursorStyle] = useState('default');
 
   // Text inline editing overlay state
@@ -193,107 +208,149 @@ export function Whiteboard() {
     return () => window.removeEventListener('paste', handlePaste);
   }, [panOffset, zoom, addElement, setSelectedIds, setActiveTool]);
 
-  // Transform client coordinates to canvas world coordinates
+  // Transform client coordinates to canvas world coordinates (reads fresh viewport state)
   const getCanvasPoint = (clientX, clientY) => {
-    const rect = canvasRef.current.getBoundingClientRect();
-    const screenX = clientX - rect.left;
-    const screenY = clientY - rect.top;
-    return screenToCanvas(screenX, screenY, panOffset, zoom);
+    const rect = canvasRef.current?.getBoundingClientRect();
+    const { panOffset: livePan, zoom: liveZoom } = useCanvasStore.getState();
+    return getClientPointToCanvas(clientX, clientY, rect, livePan, liveZoom);
+  };
+
+  // Focus textarea safely inside user interaction without triggering container scroll
+  const focusTextareaNow = () => {
+    const el = textareaRef.current;
+    if (!el) return;
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      el.focus();
+    }
+    try {
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    } catch {
+      // Ignore selection error
+    }
+  };
+
+  // Synchronize editingTextRef + React state (optionally synchronous via flushSync for mobile keyboard activation)
+  const syncSetEditingText = (nextState, { sync = false } = {}) => {
+    editingTextRef.current = nextState;
+    if (sync) {
+      flushSync(() => {
+        setEditingText(nextState);
+      });
+    } else {
+      setEditingText(nextState);
+    }
   };
 
   // Open inline text editor at a given point
-  const openTextEditor = (canvasPoint, existingElement = null) => {
-    const toolProps = toolProperties;
+  const openTextEditor = (canvasPoint, existingElement = null, options = {}) => {
+    const { toolProperties: liveProps } = useCanvasStore.getState();
+    const sessionKey = ++editorSessionCounterRef.current;
+    editorOpenedAtRef.current = Date.now();
+    doubleTapDetectorRef.current?.reset();
+
+    const nextState = existingElement
+      ? {
+          sessionKey,
+          id: existingElement.id,
+          x: existingElement.x,
+          y: existingElement.y,
+          text: existingElement.text || '',
+          originalText: existingElement.text || '',
+          fontSize: existingElement.fontSize || liveProps.fontSize,
+          fontFamily: existingElement.fontFamily || liveProps.fontFamily,
+          color: existingElement.strokeColor || liveProps.strokeColor,
+          textAlign: existingElement.textAlign || liveProps.textAlign
+        }
+      : {
+          sessionKey,
+          id: null,
+          x: canvasPoint.x,
+          y: canvasPoint.y,
+          text: '',
+          originalText: '',
+          fontSize: liveProps.fontSize,
+          fontFamily: liveProps.fontFamily,
+          color: liveProps.strokeColor,
+          textAlign: liveProps.textAlign
+        };
+
     if (existingElement) {
-      setEditingText({
-        id: existingElement.id,
-        x: existingElement.x,
-        y: existingElement.y,
-        text: existingElement.text || '',
-        originalText: existingElement.text || '',
-        fontSize: existingElement.fontSize || toolProps.fontSize,
-        fontFamily: existingElement.fontFamily || toolProps.fontFamily,
-        color: existingElement.strokeColor || toolProps.strokeColor,
-        textAlign: existingElement.textAlign || toolProps.textAlign
-      });
       setSelectedIds([existingElement.id]);
-    } else {
-      setEditingText({
-        id: null,
-        x: canvasPoint.x,
-        y: canvasPoint.y,
-        text: '',
-        originalText: '',
-        fontSize: toolProps.fontSize,
-        fontFamily: toolProps.fontFamily,
-        color: toolProps.strokeColor,
-        textAlign: toolProps.textAlign
-      });
+    }
+
+    syncSetEditingText(nextState, { sync: Boolean(options.syncFocus) });
+
+    if (options.syncFocus) {
+      focusTextareaNow();
     }
   };
 
   // Commit text editing (permanent canvas element)
   const commitTextEditor = () => {
-    if (isCancelingRef.current || isCommittingRef.current || !editingText) return;
+    const currentEditing = editingTextRef.current;
+    if (isCancelingRef.current || isCommittingRef.current || !currentEditing) return;
     isCommittingRef.current = true;
+    editingTextRef.current = null;
 
-    const trimmed = (editingText.text || '').trim();
+    const store = useCanvasStore.getState();
+    const trimmed = (currentEditing.text || '').trim();
 
-    if (editingText.id) {
+    if (currentEditing.id) {
       // Editing existing text element
       if (trimmed.length > 0) {
         const metrics = measureText(
-          editingText.text,
-          editingText.fontSize,
-          editingText.fontFamily
+          currentEditing.text,
+          currentEditing.fontSize,
+          currentEditing.fontFamily
         );
-        updateElement(
-          editingText.id,
+        store.updateElement(
+          currentEditing.id,
           {
-            text: editingText.text,
+            text: currentEditing.text,
             width: metrics.width,
             height: metrics.height,
-            fontSize: editingText.fontSize,
-            fontFamily: editingText.fontFamily,
-            strokeColor: editingText.color,
-            textAlign: editingText.textAlign
+            fontSize: currentEditing.fontSize,
+            fontFamily: currentEditing.fontFamily,
+            strokeColor: currentEditing.color,
+            textAlign: currentEditing.textAlign
           },
           true
         );
       } else {
         // Text cleared completely -> delete element
-        deleteElement(editingText.id);
+        store.deleteElement(currentEditing.id);
       }
-    } else {
+    } else if (trimmed.length > 0) {
       // Creating new text element
-      if (trimmed.length > 0) {
-        const metrics = measureText(
-          editingText.text,
-          editingText.fontSize,
-          editingText.fontFamily
-        );
-        const newEl = {
-          id: generateId(),
-          type: 'text',
-          x: editingText.x,
-          y: editingText.y,
-          width: metrics.width,
-          height: metrics.height,
-          text: editingText.text,
-          fontSize: editingText.fontSize,
-          fontFamily: editingText.fontFamily,
-          strokeColor: editingText.color,
-          textAlign: editingText.textAlign,
-          opacity: toolProperties.opacity
-        };
-        addElement(newEl);
-        setSelectedIds([newEl.id]);
-      }
+      const metrics = measureText(
+        currentEditing.text,
+        currentEditing.fontSize,
+        currentEditing.fontFamily
+      );
+      const newEl = {
+        id: generateId(),
+        type: 'text',
+        x: currentEditing.x,
+        y: currentEditing.y,
+        width: metrics.width,
+        height: metrics.height,
+        text: currentEditing.text,
+        fontSize: currentEditing.fontSize,
+        fontFamily: currentEditing.fontFamily,
+        strokeColor: currentEditing.color,
+        textAlign: currentEditing.textAlign,
+        opacity: store.toolProperties.opacity
+      };
+      store.addElement(newEl);
+      store.setSelectedIds([newEl.id]);
     }
 
     setEditingText(null);
-    if (activeTool === 'text') {
-      setActiveTool('selection');
+    if (store.activeTool === 'text') {
+      store.setActiveTool('selection');
     }
     setTimeout(() => {
       isCommittingRef.current = false;
@@ -303,21 +360,65 @@ export function Whiteboard() {
   // Cancel text editing (Escape key cancels)
   const cancelTextEditor = () => {
     isCancelingRef.current = true;
+    editingTextRef.current = null;
     setEditingText(null);
-    if (activeTool === 'text') {
-      setActiveTool('selection');
+    const store = useCanvasStore.getState();
+    if (store.activeTool === 'text') {
+      store.setActiveTool('selection');
     }
     setTimeout(() => {
       isCancelingRef.current = false;
     }, 80);
   };
 
+  // Unified handler for desktop double-click and mobile double-tap
+  const triggerCanvasDoubleInteract = (canvasPoint) => {
+    if (editingTextRef.current) return false;
+
+    const { elements: liveElements, zoom: liveZoom, activeTool: liveTool } = useCanvasStore.getState();
+    const resolution = resolveCanvasDoubleInteractAction({
+      canvasPoint,
+      elements: liveElements,
+      zoom: liveZoom,
+      activeTool: liveTool
+    });
+
+    if (resolution.action === 'none') {
+      return false;
+    }
+
+    isPointerDownRef.current = false;
+    engineRef.current.previewElement = null;
+    const selTool = engineRef.current.getTool('selection');
+    if (selTool) selTool.mode = 'idle';
+
+    if (resolution.action === 'edit_text') {
+      if (liveTool !== 'selection') {
+        setActiveTool('selection');
+      }
+      openTextEditor(canvasPoint, resolution.element, { syncFocus: true });
+      return true;
+    }
+
+    if (resolution.action === 'create_text') {
+      if (liveTool !== 'text') {
+        setActiveTool('text');
+      }
+      openTextEditor(resolution.point, null, { syncFocus: true });
+      return true;
+    }
+
+    return false;
+  };
+
   // POINTER DOWN
   const handlePointerDown = (e) => {
     activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const activeCount = activePointersRef.current.size;
 
     // Multi-touch pinch-to-zoom detection
-    if (activePointersRef.current.size === 2) {
+    if (activeCount === 2) {
+      doubleTapDetectorRef.current.invalidateMultiTouch();
       const pts = Array.from(activePointersRef.current.values());
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       const mid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
@@ -339,15 +440,27 @@ export function Whiteboard() {
       return;
     }
 
+    // Track single-finger tap candidate for mobile double-tap
+    if (activeCount === 1) {
+      doubleTapDetectorRef.current.onPointerDown({
+        pointerId: e.pointerId,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        pointerType: e.pointerType,
+        activePointerCount: activeCount,
+        now: Date.now()
+      });
+    } else {
+      doubleTapDetectorRef.current.invalidateMultiTouch();
+    }
+
     // If text editor is open and clicked canvas outside, commit text and stop
-    if (editingText) {
+    if (editingTextRef.current) {
       commitTextEditor();
       return;
     }
 
-    const rect = canvasRef.current.getBoundingClientRect();
-    const screenPoint = { x: e.clientX - rect.left, y: e.clientY - rect.top };
-    const canvasPoint = screenToCanvas(screenPoint.x, screenPoint.y, panOffset, zoom);
+    const canvasPoint = getCanvasPoint(e.clientX, e.clientY);
 
     // Pan canvas via Spacebar, Middle click, or Hand tool
     if (isSpacePressed || e.button === 1 || activeTool === 'hand') {
@@ -385,6 +498,12 @@ export function Whiteboard() {
 
   // POINTER MOVE
   const handlePointerMove = (e) => {
+    doubleTapDetectorRef.current.onPointerMove({
+      pointerId: e.pointerId,
+      clientX: e.clientX,
+      clientY: e.clientY
+    });
+
     if (activePointersRef.current.has(e.pointerId)) {
       activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     }
@@ -441,7 +560,9 @@ export function Whiteboard() {
 
   // POINTER UP
   const handlePointerUp = (e) => {
-    if (e?.pointerId) {
+    const isCanceled = e?.type === 'pointercancel';
+
+    if (e?.pointerId !== undefined) {
       activePointersRef.current.delete(e.pointerId);
     }
     if (activePointersRef.current.size < 2) {
@@ -454,45 +575,77 @@ export function Whiteboard() {
       // Ignore
     }
 
-    if (isPanningRef.current) {
+    if (isCanceled) {
+      doubleTapDetectorRef.current.onPointerCancel();
+      textClickDownRef.current = null;
+      isPointerDownRef.current = false;
       isPanningRef.current = false;
-      setCursorStyle(isSpacePressed || activeTool === 'hand' ? 'grab' : 'default');
       return;
     }
 
-    // Handle Text Tool click on mouse up
+    if (isPanningRef.current) {
+      isPanningRef.current = false;
+      setCursorStyle(isSpacePressed || activeTool === 'hand' ? 'grab' : 'default');
+      doubleTapDetectorRef.current.onPointerUp({
+        pointerId: e.pointerId,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        pointerType: e.pointerType,
+        activePointerCountAfter: activePointersRef.current.size,
+        now: Date.now()
+      });
+      return;
+    }
+
+    // Handle Text Tool click on pointer up
     if (activeTool === 'text' && textClickDownRef.current) {
       const dist = Math.hypot(e.clientX - textClickDownRef.current.x, e.clientY - textClickDownRef.current.y);
       const canvasPoint = textClickDownRef.current.canvasPoint;
       textClickDownRef.current = null;
 
       if (dist < 6) {
-        openTextEditor(canvasPoint);
+        doubleTapDetectorRef.current.reset();
+        openTextEditor(canvasPoint, null, { syncFocus: true });
         return;
       }
     }
 
-    if (!isPointerDownRef.current) return;
-    isPointerDownRef.current = false;
+    if (isPointerDownRef.current) {
+      isPointerDownRef.current = false;
+      engineRef.current.onPointerUp();
+      renderCanvas();
+    }
 
-    engineRef.current.onPointerUp();
-    renderCanvas();
+    // Check mobile touch/pen double-tap on canvas
+    const tapResult = doubleTapDetectorRef.current.onPointerUp({
+      pointerId: e.pointerId,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      pointerType: e.pointerType,
+      activePointerCountAfter: activePointersRef.current.size,
+      now: Date.now()
+    });
+
+    if (tapResult.isDoubleTap) {
+      lastTouchDoubleTapTimeRef.current = Date.now();
+      const tapCanvasPoint = getCanvasPoint(tapResult.clientX, tapResult.clientY);
+      triggerCanvasDoubleInteract(tapCanvasPoint);
+    }
   };
 
-  // DOUBLE CLICK (to edit existing text on canvas)
+  // DOUBLE CLICK (to edit existing text or create new text on empty canvas)
   const handleDoubleClick = (e) => {
-    const canvasPoint = getCanvasPoint(e.clientX, e.clientY);
-
-    // Check if double-clicked a text element
-    for (let i = elements.length - 1; i >= 0; i--) {
-      const el = elements[i];
-      if (el.type === 'text' && hitTestElement(canvasPoint.x, canvasPoint.y, el, zoom)) {
-        isPointerDownRef.current = false;
-        engineRef.current.getTool('selection').mode = 'idle';
-        openTextEditor(canvasPoint, el);
-        return;
-      }
+    if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) {
+      return;
     }
+
+    // Prevent duplicate execution if touch double-tap just triggered
+    if (Date.now() - lastTouchDoubleTapTimeRef.current < 450) {
+      return;
+    }
+
+    const canvasPoint = getCanvasPoint(e.clientX, e.clientY);
+    triggerCanvasDoubleInteract(canvasPoint);
   };
 
   // WHEEL (Zoom centered at cursor or 2-finger pan)
@@ -517,28 +670,35 @@ export function Whiteboard() {
     }
   };
 
-  // Auto-focus textarea immediately when editingText becomes active
+  // Auto-focus textarea when a new editing session mounts (keyed by sessionKey, not keystrokes)
+  const editingSessionKey = editingText?.sessionKey ?? null;
   useEffect(() => {
-    if (editingText && textareaRef.current) {
+    if (editingSessionKey !== null && textareaRef.current) {
+      focusTextareaNow();
       const timer = setTimeout(() => {
-        if (textareaRef.current) {
-          textareaRef.current.focus();
-          const len = textareaRef.current.value.length;
-          textareaRef.current.setSelectionRange(len, len);
+        if (textareaRef.current && editingTextRef.current) {
+          focusTextareaNow();
         }
       }, 20);
       return () => clearTimeout(timer);
     }
-  }, [editingText]);
+  }, [editingSessionKey]);
 
   // Calculate screen position and dimensions for inline text editor
-  const textEditorScreenPos = editingText
+  const rawEditorScreenPos = editingText
     ? canvasToScreen(editingText.x, editingText.y, panOffset, zoom)
     : { x: 0, y: 0 };
 
   const measuredTextDimensions = editingText
     ? measureText(editingText.text || 'Type text...', editingText.fontSize, editingText.fontFamily)
     : { width: 120, height: 32 };
+
+  const textEditorScreenPos = editingText
+    ? {
+        x: Math.max(8, Math.min(rawEditorScreenPos.x, Math.max(8, dimensions.width - 148))),
+        y: Math.max(8, Math.min(rawEditorScreenPos.y, Math.max(8, dimensions.height - 96)))
+      }
+    : { x: 0, y: 0 };
 
   // Handle dropping images onto the canvas
   const handleDragOver = (e) => {
@@ -596,22 +756,38 @@ export function Whiteboard() {
       {/* Inline Text Area for live editing on canvas */}
       {editingText && (
         <div
-          className="absolute z-50 transform-gpu select-text"
+          className="absolute z-50 transform-gpu select-text touch-manipulation"
           style={{
             left: `${textEditorScreenPos.x}px`,
             top: `${textEditorScreenPos.y}px`,
             transformOrigin: 'top left',
           }}
           onPointerDown={(e) => e.stopPropagation()}
+          onPointerUp={(e) => e.stopPropagation()}
           onMouseDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
         >
           <textarea
             ref={textareaRef}
             value={editingText.text}
-            onChange={(e) => setEditingText({ ...editingText, text: e.target.value })}
+            onChange={(e) => {
+              const next = { ...editingText, text: e.target.value };
+              editingTextRef.current = next;
+              setEditingText(next);
+            }}
             onBlur={(e) => {
-              // Delay commit slightly so toolbar/property buttons can be clicked if needed
+              if (isCancelingRef.current || isCommittingRef.current) return;
+              // Guard against synthetic mouse/pointer blur events right after touch mount
+              if (Date.now() - editorOpenedAtRef.current < 140) {
+                requestAnimationFrame(() => {
+                  if (textareaRef.current && editingTextRef.current) {
+                    focusTextareaNow();
+                  }
+                });
+                return;
+              }
+              // Delay commit check so toolbar/property/text controls can be clicked cleanly
               if (!e.relatedTarget || !e.relatedTarget.closest('[data-text-control]')) {
                 commitTextEditor();
               }
@@ -636,6 +812,7 @@ export function Whiteboard() {
               textAlign: editingText.textAlign || 'left',
               lineHeight: 1.3,
               width: `${Math.max(140, measuredTextDimensions.width + 30) * zoom}px`,
+              maxWidth: `${Math.max(140, dimensions.width - textEditorScreenPos.x - 16)}px`,
               height: `${Math.max(44, measuredTextDimensions.height + 20) * zoom}px`
             }}
             rows={Math.max(1, (editingText.text.split('\n').length || 1))}
